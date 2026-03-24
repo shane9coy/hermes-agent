@@ -38,10 +38,10 @@ class ContextCompressor:
     def __init__(
         self,
         model: str,
-        threshold_percent: float = 0.50,
-        protect_first_n: int = 3,
-        protect_last_n: int = 4,
-        summary_target_tokens: int = 2500,
+        threshold_percent: float = 0.8,
+        protect_first_n: int = 0,
+        protect_last_n: int = 20,
+        summary_target_tokens: int = 50, #Percentage of original token count to target for summary (e.g. 50 = 50%))
         quiet_mode: bool = False,
         summary_model_override: str = None,
         base_url: str = "",
@@ -97,13 +97,23 @@ class ContextCompressor:
             "compression_count": self.compression_count,
         }
 
-    def _generate_summary(self, turns_to_summarize: List[Dict[str, Any]]) -> Optional[str]:
+    def _generate_summary(
+        self,
+        turns_to_summarize: List[Dict[str, Any]],
+        target_output_tokens: int | None = None,
+    ) -> Optional[str]:
         """Generate a concise summary of conversation turns.
 
         Tries the auxiliary model first, then falls back to the user's main
         model.  Returns None if all attempts fail — the caller should drop
         the middle turns without a summary rather than inject a useless
         placeholder.
+
+        Args:
+            turns_to_summarize: The conversation turns to condense into a summary.
+            target_output_tokens: Desired summary length in tokens. If None,
+                falls back to self.summary_target_tokens. Used to steer how
+                much to compress — targeting 40-50% of max context post-compression.
         """
         parts = []
         for msg in turns_to_summarize:
@@ -118,6 +128,20 @@ class ContextCompressor:
             parts.append(f"[{role.upper()}]: {content}")
 
         content_to_summarize = "\n\n".join(parts)
+
+        # Estimate input token count (~4 chars/token) for the percentage hint
+        input_char_count = sum(len(p) for p in parts)
+        input_token_est = max(input_char_count // 4, 1)
+
+        # Determine output target: use target_output_tokens if provided,
+        # otherwise scale self.summary_target_tokens (percent) against input
+        if target_output_tokens is not None:
+            output_target = target_output_tokens
+        else:
+            # summary_target_tokens is treated as a percentage when None provided
+            pct = getattr(self, "summary_target_tokens", 50)
+            output_target = max(int(input_token_est * pct / 100), 50)
+
         prompt = f"""Create a concise handoff summary for a later assistant that will continue this conversation after earlier turns are compacted.
 
 Describe:
@@ -126,7 +150,7 @@ Describe:
 3. Important decisions, constraints, or user preferences
 4. Relevant data, file names, outputs, or next steps needed to continue
 
-Keep it factual, concise, and focused on helping the next assistant resume without repeating work. Target ~{self.summary_target_tokens} tokens.
+Keep it factual and focused on helping the next assistant resume without repeating work. Target approximately {output_target} tokens.
 
 ---
 TURNS TO SUMMARIZE:
@@ -142,7 +166,7 @@ Write only the summary body. Do not include any preamble or prefix; the system w
                 "task": "compression",
                 "messages": [{"role": "user", "content": prompt}],
                 "temperature": 0.3,
-                "max_tokens": self.summary_target_tokens * 2,
+                "max_tokens": max(output_target * 2, 100),  # allow headroom above target
                 "timeout": 30.0,
             }
             if self.summary_model:
@@ -308,6 +332,36 @@ Write only the summary body. Do not include any preamble or prefix; the system w
         turns_to_summarize = messages[compress_start:compress_end]
         display_tokens = current_tokens if current_tokens else self.last_prompt_tokens or estimate_messages_tokens_rough(messages)
 
+        # Calculate how many tokens we need the summary to produce to land at ~45%
+        # of max context post-compression.
+        #
+        # Use the ACTUAL prompt_tokens from the last API response (self.last_prompt_tokens)
+        # as the ground-truth input size, NOT the rough char//4 estimate.
+        # The rough estimate can be 5-10x off for tool-heavy conversations.
+        #
+        # target_post_compression = max_context * 0.45
+        # summary_target = actual_input_tokens - (max_context * 0.45)
+        #   (we replace the middle turns entirely, so the summary must make room)
+        actual_input_tokens = self.last_prompt_tokens if self.last_prompt_tokens > 0 else display_tokens
+        target_post_compression = int(self.context_length * 0.45)
+
+        # The summary needs to absorb: actual_input_tokens - target_post_compression
+        # so the total conversation lands at ~45% of context.
+        tokens_to_absorb = actual_input_tokens - target_post_compression
+
+        # Add a minimum floor so a very small input still gets a meaningful summary
+        target_output_tokens = max(tokens_to_absorb, 500)
+
+        logger.info(
+            "Compression target: input=%d tokens; land at ~45%% of %d context = %d tokens; "
+            "summary must absorb ~%d tokens; target output = %d tokens",
+            actual_input_tokens,
+            self.context_length,
+            target_post_compression,
+            tokens_to_absorb,
+            target_output_tokens,
+        )
+
         if not self.quiet_mode:
             logger.info(
                 "Context compression triggered (%d tokens >= %d threshold)",
@@ -327,7 +381,7 @@ Write only the summary body. Do not include any preamble or prefix; the system w
                 len(turns_to_summarize),
             )
 
-        summary = self._generate_summary(turns_to_summarize)
+        summary = self._generate_summary(turns_to_summarize, target_output_tokens=target_output_tokens)
 
         compressed = []
         for i in range(compress_start):
